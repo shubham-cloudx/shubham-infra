@@ -1,0 +1,19 @@
+# Pipeline Configuration
+
+# AWS Region
+aws_region = "us-west-2"
+
+# Target Account IDs
+dev_account_id     = "123456789012"  # Replace with actual DEV account ID
+qa_account_id      = "123456789013"  # Replace with actual QA account ID
+staging_account_id = "123456789014"  # Replace with actual STAGING account ID
+prod_account_id    = "123456789015"  # Replace with actual PROD account ID
+
+# Security
+cross_account_external_id = "your-unique-external-id-here"
+
+# Pipeline Configuration
+source_branch_name = "main"
+
+# Notifications (optional)
+approval_sns_topic_arn = "arn:aws:sns:us-west-2:CICD-ACCOUNT-ID:pipeline-approvals"

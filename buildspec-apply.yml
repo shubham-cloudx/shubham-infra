@@ -1,0 +1,102 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.9
+    commands:
+      # Install Terraform
+      - wget -O- https://apt.releases.hashicorp.com/gpg | gpg --dearmor | sudo tee /usr/share/keyrings/hashicorp-archive-keyring.gpg
+      - echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+      - sudo apt update && sudo apt install -y terraform
+
+  pre_build:
+    commands:
+      - echo "Applying infrastructure for environment: $ENVIRONMENT"
+      - echo "Cross-account role: $CROSS_ACCOUNT_ROLE_ARN"
+      - echo "AWS Default Region: $AWS_DEFAULT_REGION"
+
+      # Assume cross-account role
+      - |
+        if [ -n "$CROSS_ACCOUNT_ROLE_ARN" ]; then
+          echo "Assuming cross-account role..."
+          ROLE_SESSION_NAME="codebuild-apply-$(date +%s)"
+          CREDENTIALS=$(aws sts assume-role --role-arn $CROSS_ACCOUNT_ROLE_ARN --role-session-name $ROLE_SESSION_NAME --output json)
+          export AWS_ACCESS_KEY_ID=$(echo $CREDENTIALS | jq -r '.Credentials.AccessKeyId')
+          export AWS_SECRET_ACCESS_KEY=$(echo $CREDENTIALS | jq -r '.Credentials.SecretAccessKey')
+          export AWS_SESSION_TOKEN=$(echo $CREDENTIALS | jq -r '.Credentials.SessionToken')
+          echo "Successfully assumed role"
+          aws sts get-caller-identity
+        fi
+
+  build:
+    commands:
+      - echo "Starting Terraform apply for $ENVIRONMENT environment..."
+      - cd environments/$ENVIRONMENT
+
+      # Initialize Terraform with backend configuration
+      - terraform init -backend-config=backend-config.hcl
+
+      # Select workspace
+      - terraform workspace select $ENVIRONMENT
+
+      # Check if plan file exists
+      - |
+        if [ -f "../../tfplan-$ENVIRONMENT" ]; then
+          echo "Using existing plan file"
+          cp ../../tfplan-$ENVIRONMENT ./tfplan-$ENVIRONMENT
+        else
+          echo "No plan file found, generating new plan..."
+          terraform plan -out=tfplan-$ENVIRONMENT
+        fi
+
+      # Apply the Terraform plan
+      - echo "Applying Terraform configuration..."
+      - terraform apply -auto-approve tfplan-$ENVIRONMENT
+
+      # Generate apply summary
+      - |
+        echo "=== Terraform Apply Summary for $ENVIRONMENT ===" > apply-summary.txt
+        echo "Environment: $ENVIRONMENT" >> apply-summary.txt
+        echo "Timestamp: $(date)" >> apply-summary.txt
+        echo "Status: SUCCESS" >> apply-summary.txt
+        echo "" >> apply-summary.txt
+        echo "=== Terraform State List ===" >> apply-summary.txt
+        terraform state list >> apply-summary.txt
+        echo "" >> apply-summary.txt
+        echo "=== Terraform Outputs ===" >> apply-summary.txt
+        terraform output -json >> apply-summary.txt
+
+      # Show outputs
+      - echo "=== Terraform Outputs ==="
+      - terraform output
+
+      # Save outputs to file
+      - terraform output -json > terraform-outputs-$ENVIRONMENT.json
+
+      # Copy summary and outputs to artifacts
+      - cp apply-summary.txt ../../
+      - cp terraform-outputs-$ENVIRONMENT.json ../../
+
+  post_build:
+    commands:
+      - echo "Terraform apply completed successfully for $ENVIRONMENT environment"
+      - cd ../../
+      - |
+        if [ -f "apply-summary.txt" ]; then
+          echo "Apply summary:"
+          cat apply-summary.txt
+        fi
+      - echo "Build completed on `date`"
+
+artifacts:
+  files:
+    - 'apply-summary.txt'
+    - 'terraform-outputs-*.json'
+    - '**/*'
+  name: apply-artifacts-$ENVIRONMENT
+
+cache:
+  paths:
+    - '/root/.terraform.d/**/*'
+    - 'environments/$ENVIRONMENT/.terraform/**/*'

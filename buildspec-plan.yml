@@ -1,0 +1,97 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.9
+    commands:
+      # Install Terraform
+      - wget -O- https://apt.releases.hashicorp.com/gpg | gpg --dearmor | sudo tee /usr/share/keyrings/hashicorp-archive-keyring.gpg
+      - echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+      - sudo apt update && sudo apt install -y terraform
+
+  pre_build:
+    commands:
+      - echo "Planning for environment: $ENVIRONMENT"
+      - echo "Cross-account role: $CROSS_ACCOUNT_ROLE_ARN"
+      - echo "AWS Default Region: $AWS_DEFAULT_REGION"
+
+      # Assume cross-account role
+      - |
+        if [ -n "$CROSS_ACCOUNT_ROLE_ARN" ]; then
+          echo "Assuming cross-account role..."
+          ROLE_SESSION_NAME="codebuild-$(date +%s)"
+          CREDENTIALS=$(aws sts assume-role --role-arn $CROSS_ACCOUNT_ROLE_ARN --role-session-name $ROLE_SESSION_NAME --output json)
+          export AWS_ACCESS_KEY_ID=$(echo $CREDENTIALS | jq -r '.Credentials.AccessKeyId')
+          export AWS_SECRET_ACCESS_KEY=$(echo $CREDENTIALS | jq -r '.Credentials.SecretAccessKey')
+          export AWS_SESSION_TOKEN=$(echo $CREDENTIALS | jq -r '.Credentials.SessionToken')
+          echo "Successfully assumed role"
+          aws sts get-caller-identity
+        fi
+
+  build:
+    commands:
+      - echo "Starting Terraform plan for $ENVIRONMENT environment..."
+      - cd environments/$ENVIRONMENT
+
+      # Initialize Terraform with backend configuration
+      - terraform init -backend-config=backend-config.hcl
+
+      # Create workspace if it doesn't exist
+      - terraform workspace select $ENVIRONMENT || terraform workspace new $ENVIRONMENT
+
+      # Generate Terraform plan
+      - terraform plan -detailed-exitcode -out=tfplan-$ENVIRONMENT || export TF_PLAN_EXIT_CODE=$?
+
+      # Check plan exit code
+      - |
+        if [ "$TF_PLAN_EXIT_CODE" = "1" ]; then
+          echo "Terraform plan failed"
+          exit 1
+        elif [ "$TF_PLAN_EXIT_CODE" = "2" ]; then
+          echo "Terraform plan detected changes"
+          export HAS_CHANGES=true
+        else
+          echo "Terraform plan completed with no changes"
+          export HAS_CHANGES=false
+        fi
+
+      # Show the plan
+      - terraform show -no-color tfplan-$ENVIRONMENT
+
+      # Generate plan summary
+      - |
+        echo "=== Terraform Plan Summary for $ENVIRONMENT ===" > plan-summary.txt
+        echo "Environment: $ENVIRONMENT" >> plan-summary.txt
+        echo "Timestamp: $(date)" >> plan-summary.txt
+        echo "Has Changes: $HAS_CHANGES" >> plan-summary.txt
+        echo "" >> plan-summary.txt
+        terraform show -no-color tfplan-$ENVIRONMENT >> plan-summary.txt
+
+      # Save plan to artifacts
+      - cp tfplan-$ENVIRONMENT ../../
+      - cp plan-summary.txt ../../
+
+  post_build:
+    commands:
+      - echo "Terraform plan completed for $ENVIRONMENT environment"
+      - cd ../../
+      - |
+        if [ "$HAS_CHANGES" = "true" ]; then
+          echo "Changes detected in plan - ready for approval and apply"
+        else
+          echo "No changes detected in plan"
+        fi
+      - echo "Build completed on `date`"
+
+artifacts:
+  files:
+    - 'tfplan-*'
+    - 'plan-summary.txt'
+    - '**/*'
+  name: plan-artifacts-$ENVIRONMENT
+
+cache:
+  paths:
+    - '/root/.terraform.d/**/*'
+    - 'environments/$ENVIRONMENT/.terraform/**/*'

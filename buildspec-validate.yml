@@ -1,0 +1,98 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.9
+    commands:
+      # Install Terraform
+      - wget -O- https://apt.releases.hashicorp.com/gpg | gpg --dearmor | sudo tee /usr/share/keyrings/hashicorp-archive-keyring.gpg
+      - echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+      - sudo apt update && sudo apt install -y terraform
+
+      # Install tflint
+      - curl -s https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh | bash
+
+      # Install checkov
+      - pip install checkov
+
+      # Install terraform-docs
+      - curl -sSLo ./terraform-docs.tar.gz https://terraform-docs.io/dl/v0.16.0/terraform-docs-v0.16.0-$(uname)-amd64.tar.gz
+      - tar -xzf terraform-docs.tar.gz
+      - chmod +x terraform-docs
+      - sudo mv terraform-docs /usr/local/bin/
+
+      # Install terrascan
+      - curl -L "$(curl -s https://api.github.com/repos/tenable/terrascan/releases/latest | grep -o -E "https://.+?_Linux_x86_64.tar.gz")" > terrascan.tar.gz
+      - tar -xf terrascan.tar.gz terrascan && rm terrascan.tar.gz
+      - sudo mv terrascan /usr/local/bin
+
+  pre_build:
+    commands:
+      - echo "Starting validation phase..."
+      - echo "Terraform version:"
+      - terraform version
+      - echo "TFLint version:"
+      - tflint --version
+      - echo "Checkov version:"
+      - checkov --version
+
+  build:
+    commands:
+      # Terraform Format Check
+      - echo "Checking Terraform formatting..."
+      - terraform fmt -check -recursive -diff .
+
+      # Terraform Validation for each environment
+      - echo "Validating Terraform configurations..."
+      - for env in dev qa staging prod; do
+          echo "Validating $env environment...";
+          cd environments/$env;
+          terraform init -backend=false;
+          terraform validate;
+          cd ../../;
+        done
+
+      # Validate pipeline configuration
+      - echo "Validating pipeline configuration..."
+      - cd pipelines
+      - terraform init -backend=false
+      - terraform validate
+      - cd ..
+
+      # TFLint checks
+      - echo "Running TFLint..."
+      - tflint --init
+      - tflint --recursive --config=.tflint.hcl .
+
+      # Checkov security scanning
+      - echo "Running Checkov security scan..."
+      - checkov --directory . --framework terraform --output cli --quiet --compact
+
+      # Terrascan security scanning
+      - echo "Running Terrascan security scan..."
+      - terrascan scan -t terraform -d . --non-recursive --verbose false
+
+      # Generate documentation
+      - echo "Generating documentation..."
+      - for dir in modules/*/; do
+          if [ -d "$dir" ]; then
+            echo "Generating docs for $dir";
+            terraform-docs markdown table --output-file README.md --output-mode inject "$dir";
+          fi;
+        done
+
+  post_build:
+    commands:
+      - echo "Validation completed successfully!"
+      - echo "Build completed on `date`"
+
+artifacts:
+  files:
+    - '**/*'
+  name: validate-artifacts
+
+cache:
+  paths:
+    - '/root/.terraform.d/**/*'
+    - '.terraform/**/*'
